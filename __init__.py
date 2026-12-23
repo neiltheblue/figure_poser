@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Figure Poser",
     "author": "neiltheblue",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > Figure Poser",
     "description": "Re-pose 3D STL figures using quick rig limbs, pose brush tools, and STL export",

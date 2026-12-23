@@ -470,6 +470,16 @@ class FP_OT_TogglePoseBrush(bpy.types.Operator):
             bpy.ops.wm.tool_set_by_id(name="builtin_brush.Pose")
         except Exception:
             pass
+
+        pose_brush = bpy.data.brushes.get("Pose")
+        if pose_brush is not None and hasattr(pose_brush, "use_automasking_face_sets"):
+            has_multi_fs = False
+            fs_attr = obj.data.attributes.get(".sculpt_face_set")
+            if fs_attr is not None and len(fs_attr.data) > 0:
+                vals = [0] * len(fs_attr.data)
+                fs_attr.data.foreach_get("value", vals)
+                has_multi_fs = len(set(vals)) > 1
+            pose_brush.use_automasking_face_sets = has_multi_fs
         self.report({'INFO'}, "Pose Brush active: drag limbs to bend (F = brush radius).")
         return {'FINISHED'}
 
@@ -626,6 +636,195 @@ class FP_OT_ResetPose(bpy.types.Operator):
         self.report({'INFO'}, "Pose reset to rest position.")
         return {'FINISHED'}
 
+class FP_OT_AutoSegmentFaceSets(bpy.types.Operator):
+    bl_idname = "sculpt.fp_auto_segment_face_sets"
+    bl_label = "Auto-Segment Limbs (Face Sets)"
+    bl_description = "Assign Torso, Head, Arms, and Legs to Sculpt Face Sets using 3D bone capsules (align Joint Pins first for best accuracy)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.figure_poser_props
+        obj = props.target_mesh or context.active_object
+        return obj is not None and obj.type == 'MESH' and not props.is_working
+
+    def execute(self, context):
+        import bmesh
+        from mathutils.geometry import intersect_point_line
+
+        props = context.scene.figure_poser_props
+        wm = context.window_manager
+        obj = props.target_mesh or context.active_object
+
+        props.is_working = True
+        wm.progress_begin(0.0, 1.0)
+
+        try:
+            update_ui_progress(context, wm, "Building 3D limb capsules...", 0.20)
+            if context.active_object and context.active_object.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+            ensure_single_user_and_apply_scale(obj)
+
+            mesh = obj.data
+            bbox = [Vector(c) for c in obj.bound_box]
+            min_v = Vector((min(v.x for v in bbox), min(v.y for v in bbox), min(v.z for v in bbox)))
+            max_v = Vector((max(v.x for v in bbox), max(v.y for v in bbox), max(v.z for v in bbox)))
+            size = max_v - min_v
+            cx = (min_v.x + max_v.x) * 0.5
+            cy = (min_v.y + max_v.y) * 0.5
+
+            # Build joint dictionary in local mesh space from Joint Pins or default layout
+            joints = {}
+            pin_col = bpy.data.collections.get(PIN_COLLECTION_NAME)
+            if pin_col is not None:
+                inv_mat = obj.matrix_world.inverted()
+                for p in pin_col.objects:
+                    jname = p.get("fp_joint_name")
+                    if jname:
+                        joints[jname] = inv_mat @ p.matrix_world.translation
+
+            for jname, (fx, fy, fz) in DEFAULT_JOINT_LAYOUT.items():
+                if jname not in joints:
+                    joints[jname] = Vector((
+                        cx + fx * size.x,
+                        cy + fy * size.y,
+                        min_v.z + fz * size.z,
+                    ))
+
+            # Define anatomical 3D bone capsules: (face_set_id, seg_start, seg_end, radius_weight)
+            # 1: Torso, 2: Head, 3: Left Arm, 4: Right Arm, 5: Left Leg, 6: Right Leg
+            capsules = [
+                (1, joints["Pelvis"], joints["Spine"], 1.35),
+                (1, joints["Spine"], joints["Chest"], 1.45),
+                (1, joints["Shoulder.L"], joints["Shoulder.R"], 1.25),
+                (2, joints["Neck"], joints["Head_Top"], 1.15),
+                (3, joints["Shoulder.L"], joints["Elbow.L"], 0.90),
+                (3, joints["Elbow.L"], joints["Wrist.L"], 0.85),
+                (4, joints["Shoulder.R"], joints["Elbow.R"], 0.90),
+                (4, joints["Elbow.R"], joints["Wrist.R"], 0.85),
+                (5, joints["Hip.L"], joints["Knee.L"], 0.95),
+                (5, joints["Knee.L"], joints["Ankle.L"], 0.90),
+                (6, joints["Hip.R"], joints["Knee.R"], 0.95),
+                (6, joints["Knee.R"], joints["Ankle.R"], 0.90),
+            ]
+
+            def dist_to_segment(pt, a, b):
+                ab = b - a
+                len_sq = ab.length_squared
+                if len_sq < 1e-10:
+                    return (pt - a).length
+                t = max(0.0, min(1.0, (pt - a).dot(ab) / len_sq))
+                proj = a + ab * t
+                return (pt - proj).length
+
+            update_ui_progress(context, wm, "Classifying polygons by nearest 3D limb...", 0.50)
+            num_polys = len(mesh.polygons)
+            fs_values = [1] * num_polys
+            for poly in mesh.polygons:
+                c = poly.center
+                best_id = 1
+                best_score = 1e18
+                for fs_id, a, b, weight in capsules:
+                    d = dist_to_segment(c, a, b) / weight
+                    if d < best_score:
+                        best_score = d
+                        best_id = fs_id
+                fs_values[poly.index] = best_id
+
+            # Smooth jagged boundary edges via 3 passes of majority-neighbor voting
+            update_ui_progress(context, wm, "Smoothing limb boundary seams...", 0.72)
+            bm = bmesh.new()
+            bm.from_mesh(mesh)
+            bm.faces.ensure_lookup_table()
+            face_nbrs = []
+            for f in bm.faces:
+                nbrs = [lf.index for e in f.edges for lf in e.link_faces if lf.index != f.index]
+                face_nbrs.append(nbrs)
+            bm.free()
+
+            for _ in range(3):
+                next_vals = list(fs_values)
+                for fi, nbrs in enumerate(face_nbrs):
+                    if not nbrs:
+                        continue
+                    counts = {}
+                    for ni in nbrs:
+                        v = fs_values[ni]
+                        counts[v] = counts.get(v, 0) + 1
+                    top_id = max(counts, key=counts.get)
+                    if counts[top_id] > len(nbrs) * 0.5:
+                        next_vals[fi] = top_id
+                fs_values = next_vals
+
+            fs_attr = mesh.attributes.get(".sculpt_face_set")
+            if fs_attr is None:
+                fs_attr = mesh.attributes.new(name=".sculpt_face_set", type='INT', domain='FACE')
+            fs_attr.data.foreach_set("value", fs_values)
+            mesh.update()
+
+            update_ui_progress(context, wm, "Activating Face-Set Pose Brush...", 0.90)
+            bpy.ops.object.mode_set(mode='SCULPT')
+            obj.use_mesh_mirror_x = props.use_symmetry_x
+
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    for space in area.spaces:
+                        if space.type == 'VIEW_3D':
+                            space.overlay.show_overlays = True
+                            if hasattr(space.overlay, "show_sculpt_face_sets"):
+                                space.overlay.show_sculpt_face_sets = True
+
+            try:
+                bpy.ops.wm.tool_set_by_id(name="builtin_brush.Pose")
+            except Exception:
+                pass
+
+            pose_brush = bpy.data.brushes.get("Pose")
+            if pose_brush is not None and hasattr(pose_brush, "use_automasking_face_sets"):
+                pose_brush.use_automasking_face_sets = True
+
+            self.report({'INFO'}, "Segmented limbs via 3D bone capsules! Tip: Use Draw Face Sets brush to touch up any border.")
+            return {'FINISHED'}
+        finally:
+            wm.progress_end()
+            props.is_working = False
+            props.status_msg = ""
+
+class FP_OT_ClearFaceSets(bpy.types.Operator):
+    bl_idname = "sculpt.fp_clear_face_sets"
+    bl_label = "Clear Face Sets"
+    bl_description = "Reset all Sculpt Face Sets on the figure back to a single unified group"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.figure_poser_props
+        obj = props.target_mesh or context.active_object
+        return obj is not None and obj.type == 'MESH' and not props.is_working
+
+    def execute(self, context):
+        props = context.scene.figure_poser_props
+        obj = props.target_mesh or context.active_object
+
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        fs_attr = obj.data.attributes.get(".sculpt_face_set")
+        if fs_attr is not None:
+            fs_attr.data.foreach_set("value", [1] * len(obj.data.polygons))
+            obj.data.update()
+
+        pose_brush = bpy.data.brushes.get("Pose")
+        if pose_brush is not None and hasattr(pose_brush, "use_automasking_face_sets"):
+            pose_brush.use_automasking_face_sets = False
+
+        self.report({'INFO'}, "Face Sets cleared.")
+        return {'FINISHED'}
+
 classes = (
     FP_OT_ClearScene,
     FP_OT_LoadSTL,
@@ -633,6 +832,8 @@ classes = (
     FP_OT_BuildAndBindRig,
     FP_OT_ResetPose,
     FP_OT_ApplyPoseToMesh,
+    FP_OT_AutoSegmentFaceSets,
+    FP_OT_ClearFaceSets,
     FP_OT_TogglePoseBrush,
     FP_OT_ExportSTL,
 )

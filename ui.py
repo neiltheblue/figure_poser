@@ -54,9 +54,14 @@ class FP_PT_FigurePoserPanel(bpy.types.Panel):
 
         layout.separator()
 
-        # --- SECTION 2: Sculpt Pose Brush ---
+        # --- SECTION 2: Face Set / Mask-Based Limb Bender ---
         box_brush = layout.box()
-        box_brush.label(text="2. Freehand Limb Bend", icon='SCULPTMODE_HLT')
+        box_brush.label(text="2. Face-Set Limb Bender", icon='FACE_MAPS')
+
+        row_fs = box_brush.row(align=True)
+        row_fs.scale_y = 1.2
+        row_fs.operator("sculpt.fp_auto_segment_face_sets", text="Auto-Segment Limbs", icon='MOD_EXPLODE')
+        row_fs.operator("sculpt.fp_clear_face_sets", text="", icon='X')
 
         is_sculpt = context.mode == 'SCULPT'
         row_pose = box_brush.row()
